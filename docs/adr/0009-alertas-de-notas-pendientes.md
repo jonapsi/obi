@@ -1,6 +1,6 @@
 # ADR-0009: Alertas de notas pendientes
 
-- **Estado:** Aceptada
+- **Estado:** Aceptada; consecuencias sobre el envío automático actualizadas por ADR-0011
 - **Fecha:** 2026-11
 
 ## Contexto
@@ -17,5 +17,5 @@ El brief pide alertas dentro de la app para notas de sesión pendientes y revisi
 
 ## Consecuencias
 
-- El envío automático agregará un ejecutor de tareas (Celery Beat o cron), una app `notifications` y una tabla de envíos para evitar duplicados.
+- El envío automático usará el ejecutor de tareas (Celery Beat o cron) y el registro de envíos de la app `messaging` (ver ADR-0011).
 - Los mensajes a pacientes requerirán su consentimiento para ser contactados.

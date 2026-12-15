@@ -57,6 +57,52 @@ CREATE TYPE "patient_file_kind" AS ENUM (
   'supervision_feedback'
 );
 
+-- Recordatorios por WhatsApp (opción A: la API solo envía recordatorios y
+-- respuestas automáticas; recepción conversa desde WhatsApp Business)
+CREATE TYPE "appointment_action_channel" AS ENUM (
+  'staff',
+  'patient_whatsapp'
+);
+
+CREATE TYPE "message_channel" AS ENUM (
+  'whatsapp'
+);
+
+CREATE TYPE "message_direction" AS ENUM (
+  'outbound',
+  'inbound'
+);
+
+CREATE TYPE "message_purpose" AS ENUM (
+  'appointment_reminder',
+  'appointment_notice',
+  'acknowledgement'
+);
+
+CREATE TYPE "message_status" AS ENUM (
+  'queued',
+  'sent',
+  'delivered',
+  'read',
+  'failed',
+  'received'
+);
+
+CREATE TYPE "patient_intent" AS ENUM (
+  'confirm',
+  'reschedule',
+  'cancel',
+  'opt_out',
+  'free_text',
+  'unknown'
+);
+
+CREATE TYPE "member_notification_kind" AS ENUM (
+  'appointment_confirmed',
+  'appointment_cancelled',
+  'reschedule_requested'
+);
+
 -- Tablas Principales
 CREATE TABLE "accounts" (
   "id" uuid PRIMARY KEY DEFAULT (gen_random_uuid()),
@@ -104,6 +150,9 @@ CREATE TABLE "clinics" (
   "record_retention_years" smallint NOT NULL DEFAULT 5,
   "note_due_hours" smallint NOT NULL DEFAULT 48,
   "review_due_hours" smallint NOT NULL DEFAULT 72,
+  "whatsapp_reminders_enabled" boolean NOT NULL DEFAULT false,
+  "reminder_lead_hours" smallint NOT NULL DEFAULT 24,
+  "whatsapp_contact_number" varchar(20),
   "created_by_account_id" uuid NOT NULL,
   "created_at" timestamptz NOT NULL DEFAULT (now()),
   "updated_at" timestamptz NOT NULL DEFAULT (now()),
@@ -169,6 +218,9 @@ CREATE TABLE "patients" (
   "privacy_notice_version" varchar(20),
   "privacy_consent_at" timestamptz,
   "trainee_consent_at" timestamptz,
+  "whatsapp_number" varchar(20),
+  "whatsapp_opt_in_at" timestamptz,
+  "whatsapp_opt_out_at" timestamptz,
   "created_at" timestamptz NOT NULL DEFAULT (now()),
   "updated_at" timestamptz NOT NULL DEFAULT (now()),
   "deleted_at" timestamptz
@@ -195,6 +247,16 @@ CREATE TABLE "appointments" (
   "status" appointment_status NOT NULL DEFAULT 'scheduled',
   "attendance_marked_at" timestamptz,
   "attendance_marked_by_member_id" uuid,
+  "confirmed_at" timestamptz,
+  "confirmed_via" appointment_action_channel,
+  "confirmed_by_member_id" uuid,
+  "cancelled_at" timestamptz,
+  "cancelled_via" appointment_action_channel,
+  "cancelled_by_member_id" uuid,
+  "reschedule_requested_at" timestamptz,
+  "reschedule_resolved_at" timestamptz,
+  "reschedule_resolved_by_member_id" uuid,
+  "rescheduled_from_appointment_id" uuid,
   "created_at" timestamptz NOT NULL DEFAULT (now()),
   "updated_at" timestamptz NOT NULL DEFAULT (now())
 );
@@ -249,6 +311,44 @@ CREATE TABLE "one_time_tokens" (
   "created_at" timestamptz NOT NULL DEFAULT (now())
 );
 
+CREATE TABLE "patient_messages" (
+  "id" uuid PRIMARY KEY DEFAULT (gen_random_uuid()),
+  "clinic_id" uuid NOT NULL,
+  "patient_id" uuid NOT NULL,
+  "appointment_id" uuid,
+  "channel" message_channel NOT NULL DEFAULT 'whatsapp',
+  "direction" message_direction NOT NULL,
+  "purpose" message_purpose,
+  "template_name" varchar(100),
+  "template_language" varchar(10),
+  "phone_number" varchar(20) NOT NULL,
+  "provider_message_id" varchar(128),
+  "context_provider_message_id" varchar(128),
+  "status" message_status NOT NULL,
+  "patient_intent" patient_intent,
+  "error_code" integer,
+  "error_detail" varchar(255),
+  "sent_at" timestamptz,
+  "delivered_at" timestamptz,
+  "read_at" timestamptz,
+  "failed_at" timestamptz,
+  "received_at" timestamptz,
+  "processed_at" timestamptz,
+  "created_at" timestamptz NOT NULL DEFAULT (now()),
+  "updated_at" timestamptz NOT NULL DEFAULT (now())
+);
+
+CREATE TABLE "member_notifications" (
+  "id" uuid PRIMARY KEY DEFAULT (gen_random_uuid()),
+  "clinic_id" uuid NOT NULL,
+  "recipient_member_id" uuid NOT NULL,
+  "appointment_id" uuid NOT NULL,
+  "kind" member_notification_kind NOT NULL,
+  "source_message_id" uuid,
+  "created_at" timestamptz NOT NULL DEFAULT (now()),
+  "read_at" timestamptz
+);
+
 -- Índices B-Tree
 CREATE UNIQUE INDEX ON "accounts" (lower("email")) WHERE "deleted_at" IS NULL;
 CREATE UNIQUE INDEX ON "accounts" ("phone_number") WHERE "phone_number" IS NOT NULL AND "deleted_at" IS NULL;
@@ -271,6 +371,16 @@ CREATE INDEX ON "supervisions" ("supervisor_member_id") WHERE "ended_at" IS NULL
 CREATE UNIQUE INDEX ON "clinical_documents" ("supersedes_document_id");
 CREATE INDEX ON "patient_files" ("clinic_id", "patient_id", "kind") WHERE "deleted_at" IS NULL;
 CREATE UNIQUE INDEX ON "one_time_tokens" ("token_hash");
+CREATE INDEX ON "patients" ("whatsapp_number") WHERE "whatsapp_number" IS NOT NULL AND "deleted_at" IS NULL;
+CREATE UNIQUE INDEX ON "appointments" ("rescheduled_from_appointment_id");
+CREATE INDEX ON "appointments" ("clinic_id", "reschedule_requested_at") WHERE "reschedule_requested_at" IS NOT NULL AND "reschedule_resolved_at" IS NULL;
+CREATE UNIQUE INDEX ON "patient_messages" ("clinic_id", "id");
+CREATE UNIQUE INDEX ON "patient_messages" ("provider_message_id") WHERE "provider_message_id" IS NOT NULL;
+CREATE UNIQUE INDEX ON "patient_messages" ("appointment_id") WHERE "direction" = 'outbound' AND "purpose" = 'appointment_reminder' AND "status" <> 'failed';
+CREATE INDEX ON "patient_messages" ("context_provider_message_id") WHERE "context_provider_message_id" IS NOT NULL;
+CREATE INDEX ON "patient_messages" ("clinic_id", "patient_id", "created_at");
+CREATE UNIQUE INDEX ON "member_notifications" ("recipient_member_id", "source_message_id") WHERE "source_message_id" IS NOT NULL;
+CREATE INDEX ON "member_notifications" ("recipient_member_id", "created_at") WHERE "read_at" IS NULL;
 
 -- Llaves Foráneas (Nuevas y Existentes)
 ALTER TABLE "account_credentials" ADD FOREIGN KEY ("account_id") REFERENCES "accounts" ("id") DEFERRABLE INITIALLY IMMEDIATE;
@@ -305,6 +415,17 @@ ALTER TABLE "patient_files" ADD FOREIGN KEY ("clinic_id", "patient_id") REFERENC
 ALTER TABLE "patient_files" ADD FOREIGN KEY ("clinic_id", "author_member_id") REFERENCES "clinic_members" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
 ALTER TABLE "one_time_tokens" ADD FOREIGN KEY ("account_id") REFERENCES "accounts" ("id") DEFERRABLE INITIALLY IMMEDIATE;
 ALTER TABLE "one_time_tokens" ADD FOREIGN KEY ("member_id") REFERENCES "clinic_members" ("id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "appointments" ADD FOREIGN KEY ("clinic_id", "confirmed_by_member_id") REFERENCES "clinic_members" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "appointments" ADD FOREIGN KEY ("clinic_id", "cancelled_by_member_id") REFERENCES "clinic_members" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "appointments" ADD FOREIGN KEY ("clinic_id", "reschedule_resolved_by_member_id") REFERENCES "clinic_members" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "appointments" ADD FOREIGN KEY ("clinic_id", "rescheduled_from_appointment_id") REFERENCES "appointments" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "patient_messages" ADD FOREIGN KEY ("clinic_id") REFERENCES "clinics" ("id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "patient_messages" ADD FOREIGN KEY ("clinic_id", "patient_id") REFERENCES "patients" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "patient_messages" ADD FOREIGN KEY ("clinic_id", "appointment_id") REFERENCES "appointments" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "member_notifications" ADD FOREIGN KEY ("clinic_id") REFERENCES "clinics" ("id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "member_notifications" ADD FOREIGN KEY ("clinic_id", "recipient_member_id") REFERENCES "clinic_members" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "member_notifications" ADD FOREIGN KEY ("clinic_id", "appointment_id") REFERENCES "appointments" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE "member_notifications" ADD FOREIGN KEY ("clinic_id", "source_message_id") REFERENCES "patient_messages" ("clinic_id", "id") DEFERRABLE INITIALLY IMMEDIATE;
 
 -- Restricciones CHECK
 ALTER TABLE "clinics" ADD CONSTRAINT "clinics_record_retention_min" CHECK (record_retention_years >= 5);
@@ -325,6 +446,21 @@ ALTER TABLE "patient_files" ADD CONSTRAINT "patient_files_size_positive" CHECK (
 ALTER TABLE "one_time_tokens" ADD CONSTRAINT "one_time_tokens_target_check" CHECK ((account_id IS NOT NULL AND member_id IS NULL) OR (account_id IS NULL AND member_id IS NOT NULL));
 ALTER TABLE "one_time_tokens" ADD CONSTRAINT "one_time_tokens_invitation_targets_member" CHECK ((purpose = 'invitation') = (member_id IS NOT NULL));
 ALTER TABLE "one_time_tokens" ADD CONSTRAINT "one_time_tokens_expires_after_created" CHECK (expires_at > created_at);
+ALTER TABLE "clinics" ADD CONSTRAINT "clinics_reminder_lead_hours_range" CHECK (reminder_lead_hours BETWEEN 1 AND 168);
+ALTER TABLE "patients" ADD CONSTRAINT "patients_opt_in_requires_number" CHECK (whatsapp_opt_in_at IS NULL OR whatsapp_number IS NOT NULL);
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_confirmed_consistent" CHECK ((confirmed_at IS NULL) = (confirmed_via IS NULL));
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_confirmed_by_iff_staff" CHECK ((confirmed_by_member_id IS NOT NULL) = COALESCE(confirmed_via = 'staff', false));
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_cancelled_consistent" CHECK ((status = 'cancelled') = (cancelled_at IS NOT NULL) AND (cancelled_at IS NULL) = (cancelled_via IS NULL));
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_cancelled_by_iff_staff" CHECK ((cancelled_by_member_id IS NOT NULL) = COALESCE(cancelled_via = 'staff', false));
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_reschedule_resolved_after_request" CHECK (reschedule_resolved_at IS NULL OR reschedule_requested_at IS NOT NULL);
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_reschedule_resolved_by_consistent" CHECK ((reschedule_resolved_at IS NULL) = (reschedule_resolved_by_member_id IS NULL));
+ALTER TABLE "appointments" ADD CONSTRAINT "appointments_not_rescheduled_from_self" CHECK (rescheduled_from_appointment_id IS NULL OR rescheduled_from_appointment_id <> id);
+ALTER TABLE "patient_messages" ADD CONSTRAINT "patient_messages_outbound_shape" CHECK (direction <> 'outbound' OR (purpose IS NOT NULL AND patient_intent IS NULL AND received_at IS NULL AND status <> 'received'));
+ALTER TABLE "patient_messages" ADD CONSTRAINT "patient_messages_inbound_shape" CHECK (direction <> 'inbound' OR (purpose IS NULL AND template_name IS NULL AND status = 'received' AND received_at IS NOT NULL AND patient_intent IS NOT NULL AND provider_message_id IS NOT NULL));
+ALTER TABLE "patient_messages" ADD CONSTRAINT "patient_messages_template_language" CHECK ((template_name IS NULL) = (template_language IS NULL));
+ALTER TABLE "patient_messages" ADD CONSTRAINT "patient_messages_reminder_has_appointment" CHECK (purpose IS DISTINCT FROM 'appointment_reminder' OR appointment_id IS NOT NULL);
+ALTER TABLE "patient_messages" ADD CONSTRAINT "patient_messages_failed_has_time" CHECK ((status = 'failed') = (failed_at IS NOT NULL));
+ALTER TABLE "member_notifications" ADD CONSTRAINT "member_notifications_read_after_created" CHECK (read_at IS NULL OR read_at >= created_at);
 
 -- Restricción EXCLUDE para citas traslapadas (Requiere btree_gist)
 -- Las citas canceladas no bloquean el horario.
@@ -340,6 +476,8 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'obi_app') THEN
     REVOKE ALL ON "audit_log" FROM obi_app;
     GRANT SELECT, INSERT ON "audit_log" TO obi_app;
+    REVOKE ALL ON "patient_messages", "member_notifications" FROM obi_app;
+    GRANT SELECT, INSERT, UPDATE ON "patient_messages", "member_notifications" TO obi_app;
   ELSE
     RAISE NOTICE 'Rol obi_app no existe: crear el rol y volver a aplicar los permisos de audit_log';
   END IF;
@@ -405,3 +543,24 @@ COMMENT ON COLUMN "supervisions"."trainee_level" IS 'student: últimos semestres
 COMMENT ON COLUMN "supervisions"."ends_on" IS 'Fin previsto del convenio académico';
 COMMENT ON COLUMN "supervisions"."ended_at" IS 'Fin real; activa mientras sea nulo';
 COMMENT ON COLUMN "supervisions"."ended_by_member_id" IS 'Solo cuando ended_at tiene valor';
+COMMENT ON COLUMN "clinics"."whatsapp_reminders_enabled" IS 'La clínica activa los recordatorios por WhatsApp';
+COMMENT ON COLUMN "clinics"."reminder_lead_hours" IS 'Horas antes de starts_at para enviar el recordatorio (1–168), en la zona horaria de la clínica';
+COMMENT ON COLUMN "clinics"."whatsapp_contact_number" IS 'E.164. WhatsApp de recepción que se cita en las respuestas automáticas. Nulo si es el mismo número de la API (coexistencia)';
+COMMENT ON COLUMN "patients"."whatsapp_number" IS 'E.164. Destino de los recordatorios; puede ser de un familiar (p. ej., en menores) y se trata como del paciente. Nulo: sin recordatorios, recepción confirma a mano';
+COMMENT ON COLUMN "patients"."whatsapp_opt_in_at" IS 'Consentimiento expreso para recibir recordatorios por WhatsApp, capturado en el alta. Se envía si opt_in no es nulo y (opt_out es nulo u opt_out < opt_in)';
+COMMENT ON COLUMN "patients"."whatsapp_opt_out_at" IS 'El paciente pidió no recibir más mensajes (desde Obi o respondiendo al mensaje). Un opt_in posterior lo anula';
+COMMENT ON COLUMN "appointments"."confirmed_at" IS 'Confirmación del paciente. No cambia status: status describe el resultado (asistió, no asistió, cancelada). Confirmar de nuevo no genera aviso';
+COMMENT ON COLUMN "appointments"."confirmed_by_member_id" IS 'Solo si confirmed_via = staff (p. ej., recepción confirmó por llamada)';
+COMMENT ON COLUMN "appointments"."cancelled_at" IS 'Obligatorio si status = cancelled. Cancelar es final: un botón posterior del paciente no la reactiva';
+COMMENT ON COLUMN "appointments"."cancelled_by_member_id" IS 'Solo si cancelled_via = staff; nulo si canceló el paciente por WhatsApp';
+COMMENT ON COLUMN "appointments"."reschedule_requested_at" IS 'El paciente pidió reagendar. La cita sigue scheduled y su horario queda apartado hasta que recepción la resuelva';
+COMMENT ON COLUMN "appointments"."reschedule_resolved_at" IS 'Recepción resolvió la solicitud: canceló la cita y creó la nueva (rescheduled_from_appointment_id), la canceló sin nueva fecha o el paciente conservó el horario';
+COMMENT ON COLUMN "appointments"."rescheduled_from_appointment_id" IS 'Cita cancelada que esta reemplaza. Reagendar = cancelar la original + crear una nueva, que recibe su propio recordatorio';
+COMMENT ON TABLE "patient_messages" IS 'Mensajes con pacientes (WhatsApp Cloud API): envíos, estados del webhook y respuestas por botón. Evita recordatorios duplicados. Sin borrado. No guarda texto libre (opción A); la opción B agrega body_text, sent_by_member_id y el propósito staff_message. Acciones del paciente en audit_log con actor nulo: WHATSAPP_CONFIRM, WHATSAPP_CANCEL, WHATSAPP_RESCHEDULE_REQUEST, WHATSAPP_OPT_OUT';
+COMMENT ON COLUMN "patient_messages"."phone_number" IS 'Snapshot E.164 del número usado; el del paciente puede cambiar';
+COMMENT ON COLUMN "patient_messages"."provider_message_id" IS 'wamid de Meta. Nulo mientras status = queued. Único: el webhook puede reenviar eventos';
+COMMENT ON COLUMN "patient_messages"."context_provider_message_id" IS 'En entrantes: wamid del mensaje al que responde (botones). Liga la respuesta a la cita aunque el número esté en dos pacientes o clínicas';
+COMMENT ON COLUMN "patient_messages"."status" IS 'Último estado conocido. Los webhooks llegan en desorden: no retroceder (read no vuelve a delivered); cada estado guarda su fecha';
+COMMENT ON COLUMN "patient_messages"."processed_at" IS 'Entrantes: cuándo se aplicó la acción a la cita y se crearon los avisos. Un botón sobre una cita cancelada o pasada no cambia nada y recibe respuesta que remite a recepción';
+COMMENT ON TABLE "member_notifications" IS 'Avisos en la app por respuestas de pacientes. Se crean para el terapeuta de la cita y cada recepcionista activa (regla en la app), solo si la acción cambió la cita';
+COMMENT ON COLUMN "member_notifications"."source_message_id" IS 'Respuesta del paciente que originó el aviso';

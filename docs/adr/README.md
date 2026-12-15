@@ -16,3 +16,4 @@ Para cambiar una decisión, se escribe un ADR nuevo que la reemplace y se marca 
 | [0008](0008-expediente-personalizable.md) | Expediente personalizable con bloques tipados | Aceptada |
 | [0009](0009-alertas-de-notas-pendientes.md) | Alertas de notas pendientes | Aceptada |
 | [0010](0010-firmas-clinicas.md) | Firmas clínicas sin firma electrónica en el MVP | Aceptada |
+| [0011](0011-recordatorios-por-whatsapp.md) | Recordatorios de citas por WhatsApp | Aceptada |
